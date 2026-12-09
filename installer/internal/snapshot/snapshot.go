@@ -707,6 +707,19 @@ func gatewaySkipsEnv(st *state.Setup) []string {
 	}
 }
 
+// SkippedGatewayNotes says which built-in gateways st leaves out, one line
+// each, for the completion screen and the exit summary.
+func SkippedGatewayNotes(st *state.Setup) []string {
+	var notes []string
+	if st.NoAtenetRouter {
+		notes = append(notes, "atenet-router is not installed ("+NoAtenetRouterEnv+"), so this install has no ingress router.")
+	}
+	if st.NoAtenetEgress {
+		notes = append(notes, "atenet-egress and the bundled credential provider are not installed ("+NoAtenetEgressEnv+"), so actors have no egress gateway.")
+	}
+	return notes
+}
+
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
 // envoy-dataplane image, which 0.2 and later do.
 func HasEnvoyDockerfile(root string) bool {
