@@ -740,6 +740,19 @@ func gatewaySkipsEnv(st *state.Setup) []string {
 	}
 }
 
+// SkippedGatewayNotes says which built-in gateways st leaves out, one line
+// each, for the completion screen and the exit summary.
+func SkippedGatewayNotes(st *state.Setup) []string {
+	var notes []string
+	if st.NoAtenetRouter {
+		notes = append(notes, "atenet-router is not installed ("+NoAtenetRouterEnv+"), so this install has no ingress router.")
+	}
+	if st.NoAtenetEgress {
+		notes = append(notes, "atenet-egress and the bundled credential provider are not installed ("+NoAtenetEgressEnv+").")
+	}
+	return notes
+}
+
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
 // envoy-dataplane image, which 0.2 and later do.
 func HasEnvoyDockerfile(root string) bool {
@@ -1174,6 +1187,9 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 			"Building go.ate.dev/substrate/cmd/atelet",
 		)
 	}
+	if !st.NoAtenetEgress {
+		sim = append(sim, "[step]: deploy_k8s_credential_provider")
+	}
 	return execx.Spec{
 		Label:   "ate-setup deploy ate-system",
 		Display: "go run ./cmd/ate-setup deploy ate-system" + display,
@@ -1181,7 +1197,6 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 			b.withOverlay(cordonLines(st)+"go run ./cmd/ate-setup deploy ate-system"+argv+placementLines(st))),
 		Env: append(b.controlPlaneEnv(st), sandboxClassesEnv(state.SandboxGVisor)),
 		SimLines: append(sim,
-			"[step]: deploy_k8s_credential_provider",
 			"[step]: Waiting for ATE system components to be ready...",
 			`deployment "ate-api-server" successfully rolled out`,
 			`daemon set "atelet" successfully rolled out`,
@@ -2031,17 +2046,19 @@ func (b *Builder) EnableAutoscaling(st *state.Setup) execx.Spec {
 func (b *Builder) Verify(st *state.Setup) execx.Spec {
 	lines := append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)...)
 	lines = append(lines, "kubectl get pods -n ate-system")
+	sim := []string{
+		"NAME                              READY   STATUS    RESTARTS   AGE",
+		"ate-api-server-6f4d9c-x2lkq       1/1     Running   0          2m",
+		"ate-controller-58fd7b-mm4tw       1/1     Running   0          2m",
+		"atelet-9kzql                      1/1     Running   0          2m",
+	}
+	if !st.NoAtenetRouter {
+		sim = append(sim, "atenet-router-7f66d8-qq2vr        1/1     Running   0          2m")
+	}
 	return execx.Spec{
-		Label:   "verify ate-system",
-		Display: "kubectl get pods -n ate-system",
-		Argv:    []string{"bash", "-c", strings.Join(lines, "\n")},
-		SimLines: []string{
-			"NAME                              READY   STATUS    RESTARTS   AGE",
-			"ate-api-server-6f4d9c-x2lkq       1/1     Running   0          2m",
-			"ate-controller-58fd7b-mm4tw       1/1     Running   0          2m",
-			"atelet-9kzql                      1/1     Running   0          2m",
-			"atenet-router-7f66d8-qq2vr        1/1     Running   0          2m",
-			"postgres-0                        1/1     Running   0          3m",
-		},
+		Label:    "verify ate-system",
+		Display:  "kubectl get pods -n ate-system",
+		Argv:     []string{"bash", "-c", strings.Join(lines, "\n")},
+		SimLines: append(sim, "postgres-0                        1/1     Running   0          3m"),
 	}
 }
