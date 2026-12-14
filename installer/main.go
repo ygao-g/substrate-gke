@@ -134,6 +134,14 @@ func main() {
 		return
 	}
 
+	// The gateway skips come from the environment. One the run cannot
+	// honour stops it here, before the wizard has provisioned anything.
+	noRouter, noEgress, err := snapshot.GatewaySkips(*demo, root, managed)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
 	// Everything from here on is the wizard, a Bubble Tea program. Piped or
 	// redirected (`go run . | tee log`, a CI step) it never learns its window
 	// size and repaints "loading…" forever, so refuse up front and say why.
@@ -186,6 +194,7 @@ func main() {
 	deps.Builder.GKEOverlay = overlayDir
 	deps.Builder.Self = exe
 	deps.Setup.DemoMode = *demo
+	deps.Setup.NoAtenetRouter, deps.Setup.NoAtenetEgress = noRouter, noEgress
 	if dir, err := snapshot.DefaultUpgradeDir(); err == nil {
 		deps.UpgradeDir = dir
 	} else {

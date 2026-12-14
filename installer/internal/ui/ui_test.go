@@ -4043,6 +4043,34 @@ func TestImagesScreenOffersTheRecordsRegistryOnUpgrade(t *testing.T) {
 	}
 }
 
+// The offered pin is taken without asking the remote. A gateway skip on a
+// tree the installer fetches is the exception: the pin is then resolved like
+// any other revision, which checks that its ate-setup knows the skip.
+func TestImagesScreenResolvesThePinForAGatewaySkip(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		managed, skip bool
+		wantResolving bool
+	}{
+		{"no skip", true, false, false},
+		{"skip on a fetched tree", true, true, true},
+		{"skip on the user's tree", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := &Deps{Setup: state.NewSetup(), Builder: snapshot.NewBuilder(t.TempDir(), tc.managed)}
+			deps.Setup.NoAtenetEgress = tc.skip
+			scr := newImagesScreen(deps)
+			scr.enterRelease()
+			// The returned command is not run: on a real run it asks the remote.
+			scr.submitRelease()
+			defer scr.stopResolving()
+			if scr.resolving != tc.wantResolving {
+				t.Errorf("submitting the offered pin: resolving = %v, want %v", scr.resolving, tc.wantResolving)
+			}
+		})
+	}
+}
+
 // With --substrate-root the manifests come from the user's tree, so the
 // pre-built track has to say the images must match it: every field can stay
 // at its default and still pair that tree with the release's images.
@@ -4444,6 +4472,42 @@ func TestIngressStepOnADemoRun(t *testing.T) {
 	}
 	if !slices.Equal(deps.Setup.IngressAllowedSPIFFEIDs, snapshot.DemoClientSPIFFEIDs) {
 		t.Errorf("allowlist = %v, want only the demo drivers", deps.Setup.IngressAllowedSPIFFEIDs)
+	}
+}
+
+// A run without atenet-router has no allowlist to ask for: the step names
+// the variable that skips the router, takes no text, empties the allowlist,
+// and warns when an exported ATE_INGRESS_ALLOWED_SPIFFE_IDS is not used.
+func TestIngressStepOnARouterSkip(t *testing.T) {
+	deps := &Deps{Setup: state.NewSetup(), Builder: snapshot.NewBuilder(t.TempDir(), false)}
+	deps.Setup.NoAtenetRouter = true
+	// What an earlier visit of the step entered, before the skip was set.
+	deps.Setup.IngressAllowedSPIFFEIDs = []string{testClientID}
+	t.Setenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS", "")
+	scr := newIngressScreen(deps)
+	view := flat(scr.View(120))
+	for _, want := range []string{snapshot.NoAtenetRouterEnv + " is set", "no ingress router", "Press [enter] to continue"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("router-skip step lacks %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "is not used for this run") {
+		t.Errorf("warned about an exported value that is not there:\n%s", view)
+	}
+	if scr.CapturesText() {
+		t.Error("the router-skip step captures text, but has no field")
+	}
+
+	const exported = "spiffe://cluster.local/ns/old/sa/default"
+	t.Setenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS", exported)
+	if view := flat(scr.View(120)); !strings.Contains(view, exported) || !strings.Contains(view, "is not used for this run") {
+		t.Errorf("no warning that the exported value is not used:\n%s", view)
+	}
+	if cmd := scr.Update(key("enter")); cmd == nil {
+		t.Fatal("enter did not advance the router-skip step")
+	}
+	if got := deps.Setup.IngressAllowedSPIFFEIDs; len(got) != 0 {
+		t.Errorf("allowlist = %v, want it empty without the router", got)
 	}
 }
 

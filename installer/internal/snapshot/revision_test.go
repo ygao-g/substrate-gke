@@ -242,6 +242,25 @@ func TestVerifyCommitDetectsMissingCSIDriverConfigCRD(t *testing.T) {
 	}
 }
 
+// commitTree makes the tree of the testRemote at remote hold exactly files,
+// and returns the commit's SHA.
+func commitTree(t *testing.T, remote string, run func(args ...string) string, files map[string]string) string {
+	t.Helper()
+	run("rm", "-r", "--quiet", "--ignore-unmatch", "cmd")
+	for path, content := range files {
+		full := filepath.Join(remote, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", path)
+	}
+	run("commit", "--quiet", "--allow-empty", "-m", "tree")
+	return run("rev-parse", "HEAD")
+}
+
 // ate-setup declared --image-repo in cmd/root.go until v0.4.0 moved it to
 // config/setting.go, and root.go may go away entirely. Any of those trees
 // installs pre-built images. One whose ate-setup never names the flag does
@@ -253,23 +272,6 @@ func TestVerifyCommitFindsTheImageFlags(t *testing.T) {
 		flag    = `Flag: "image-repo",` + "\n"
 	)
 	remote, run := testRemote(t)
-	// commit makes the tree hold exactly files, and returns its SHA.
-	commit := func(files map[string]string) string {
-		t.Helper()
-		run("rm", "-r", "--quiet", "--ignore-unmatch", "cmd")
-		for path, content := range files {
-			full := filepath.Join(remote, path)
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			run("add", path)
-		}
-		run("commit", "--quiet", "--allow-empty", "-m", "tree")
-		return run("rev-parse", "HEAD")
-	}
 
 	for _, tc := range []struct {
 		name  string
@@ -283,7 +285,7 @@ func TestVerifyCommitFindsTheImageFlags(t *testing.T) {
 		{"root.go without it", map[string]string{root: "package cmd\n"}, false},
 		{"setting.go without it", map[string]string{setting: "package config\n"}, false},
 	} {
-		sha := commit(tc.files)
+		sha := commitTree(t, remote, run, tc.files)
 		_, _, err := verifyCommit(context.Background(), remote, sha, true)
 		if tc.ok && err != nil {
 			t.Errorf("%s: verifyCommit = %v, want nil", tc.name, err)
@@ -291,6 +293,47 @@ func TestVerifyCommitFindsTheImageFlags(t *testing.T) {
 		if !tc.ok && err == nil {
 			t.Errorf("%s: verifyCommit accepted a tree without --%s", tc.name, imageFlagsName)
 		}
+	}
+}
+
+// A tree whose ate-setup does not name a gateway skip ignores the variable
+// and installs the gateway, so a run that sets the skip must not take it. The
+// check is the same on both tracks, and one without ate-setup is not judged.
+func TestVerifyCommitFindsTheGatewaySkips(t *testing.T) {
+	const (
+		setting = "cmd/ate-setup/internal/config/setting.go"
+		flag    = `Flag: "image-repo",` + "\n"
+		router  = `Env: "` + NoAtenetRouterEnv + `",` + "\n"
+		egress  = `Env: "` + NoAtenetEgressEnv + `",` + "\n"
+	)
+	both := []string{NoAtenetRouterEnv, NoAtenetEgressEnv}
+	remote, run := testRemote(t)
+
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		skips   []string
+		wantErr string
+	}{
+		{"both named", map[string]string{setting: flag + router + egress}, both, ""},
+		{"the one set is named", map[string]string{setting: flag + egress}, []string{NoAtenetEgressEnv}, ""},
+		{"one of two named", map[string]string{setting: flag + router}, both, NoAtenetEgressEnv},
+		{"neither named", map[string]string{setting: flag}, []string{NoAtenetRouterEnv}, NoAtenetRouterEnv},
+		{"neither named, no skip", map[string]string{setting: flag}, nil, ""},
+		{"no ate-setup", map[string]string{}, both, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sha := commitTree(t, remote, run, tc.files)
+			for _, needImageFlags := range []bool{false, true} {
+				_, _, err := verifyCommit(context.Background(), remote, sha, needImageFlags, tc.skips...)
+				if tc.wantErr == "" && err != nil {
+					t.Errorf("verifyCommit(needImageFlags=%v) = %v, want nil", needImageFlags, err)
+				}
+				if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), "predates ate-setup's "+tc.wantErr)) {
+					t.Errorf("verifyCommit(needImageFlags=%v) = %v, want an error that names %s", needImageFlags, err, tc.wantErr)
+				}
+			}
+		})
 	}
 }
 

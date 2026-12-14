@@ -163,12 +163,23 @@ func (s *imagesScreen) resolve(ref string) tea.Cmd {
 	// Only the pre-built track passes --image-repo, so only it needs a tree
 	// whose ate-setup knows the flag.
 	needImageFlags := s.mode == "release"
+	skips := s.skips()
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	return func() tea.Msg {
-		rev, err := snapshot.Resolve(ctx, repo, ref, needImageFlags)
+		rev, err := snapshot.Resolve(ctx, repo, ref, needImageFlags, skips...)
 		return resolvedMsg{s, rev, err}
 	}
+}
+
+// skips names the gateway skips the revision's ate-setup has to know. A tree
+// the user supplied is the one installed from whatever revision is named
+// here, and was checked when the installer started.
+func (s *imagesScreen) skips() []string {
+	if !s.deps.Builder.Managed {
+		return nil
+	}
+	return snapshot.SkipVariables(s.deps.Setup)
 }
 
 // stopResolving abandons an in-flight resolve, killing the git it is waiting
@@ -215,10 +226,12 @@ func (s *imagesScreen) submitRelease() tea.Cmd {
 	}
 	st := s.deps.Setup
 	st.ImageRepo, st.ImageTag = registry, tag
-	if rev == snapshot.Commit {
+	if rev == snapshot.Commit && len(s.skips()) == 0 {
 		// The offered commit, unedited. It is the pin every other part of
 		// the installer already trusts, so asking the remote about it would
-		// only add a round trip, and a way for the default path to fail.
+		// only add a round trip, and a way for the default path to fail. A
+		// gateway skip is the exception: nothing else checks that the pin's
+		// ate-setup knows it.
 		s.useSource(snapshot.Revision{Repo: snapshot.RepoURL, Commit: snapshot.Commit})
 		return goNext
 	}

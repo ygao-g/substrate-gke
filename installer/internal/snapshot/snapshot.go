@@ -634,15 +634,76 @@ func UnsupportedDataplane() string {
 
 // dataplaneEnv passes Dataplane to ate-setup, replacing any value the caller
 // exported. The doctor has already refused another value; this keeps a run
-// that skipped it on envoy too. It also pins the built-in ingress/egress
-// gateways on: ate-setup from v1.1 reads ATE_INSTALL_NO_ATENET_ROUTER and
-// ATE_INSTALL_NO_ATENET_EGRESS from the environment, and either being true
-// conflicts with the allowlist and credential provider the installer sets.
+// that skipped it on envoy too.
 func dataplaneEnv() []string {
+	return []string{"ATE_ATENET_DATAPLANE=" + Dataplane}
+}
+
+// NoAtenetRouterEnv and NoAtenetEgressEnv are the variables of ate-setup's
+// --no-atenet-router and --no-atenet-egress, which leave a built-in gateway
+// out of the install. Trees before agent-substrate/substrate#4347 ignore
+// them.
+const (
+	NoAtenetRouterEnv = "ATE_INSTALL_NO_ATENET_ROUTER"
+	NoAtenetEgressEnv = "ATE_INSTALL_NO_ATENET_EGRESS"
+)
+
+// GatewaySkips reads the caller's NoAtenetRouterEnv and NoAtenetEgressEnv
+// the way ate-setup reads a bool setting: true or 1 sets it, false, 0 or
+// unset does not, and anything else is an error.
+//
+// It also refuses a skip the run cannot honour. A demo run needs the router:
+// the counter demos' drivers (agent-substrate/substrate#3178) call their
+// actors through it. A tree the user supplied has to know each skip that is
+// set; a tree the installer fetches is checked when the images step resolves
+// its revision.
+func GatewaySkips(demo bool, root string, managed bool) (router, egress bool, err error) {
+	var set []string
+	for _, s := range []struct {
+		name string
+		skip *bool
+	}{{NoAtenetRouterEnv, &router}, {NoAtenetEgressEnv, &egress}} {
+		switch v := os.Getenv(s.name); v {
+		case "true", "1":
+			*s.skip = true
+			set = append(set, s.name)
+		case "false", "0", "":
+		default:
+			return false, false, fmt.Errorf("%s must be true or false, got %q", s.name, v)
+		}
+	}
+	if demo && router {
+		return false, false, fmt.Errorf(
+			"--demo needs atenet-router, which %s leaves out: the demo drivers call their actors through it; unset the variable, or run without --demo",
+			NoAtenetRouterEnv)
+	}
+	if !managed {
+		if err := checkTreeSkips(root, set); err != nil {
+			return false, false, err
+		}
+	}
+	return router, egress, nil
+}
+
+// SkipVariables names the gateway skips st sets.
+func SkipVariables(st *state.Setup) []string {
+	var names []string
+	if st.NoAtenetRouter {
+		names = append(names, NoAtenetRouterEnv)
+	}
+	if st.NoAtenetEgress {
+		names = append(names, NoAtenetEgressEnv)
+	}
+	return names
+}
+
+// gatewaySkipsEnv passes st's gateway skips to ate-setup, in place of what
+// the caller exported. Both are sent even when false, so the environment
+// panel and the log name the gateways the run installs.
+func gatewaySkipsEnv(st *state.Setup) []string {
 	return []string{
-		"ATE_ATENET_DATAPLANE=" + Dataplane,
-		"ATE_INSTALL_NO_ATENET_ROUTER=false",
-		"ATE_INSTALL_NO_ATENET_EGRESS=false",
+		NoAtenetRouterEnv + "=" + strconv.FormatBool(st.NoAtenetRouter),
+		NoAtenetEgressEnv + "=" + strconv.FormatBool(st.NoAtenetEgress),
 	}
 }
 
@@ -1099,7 +1160,7 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 // replaces ate-setup's install record, which the upgrade flow reads, so a
 // partial deploy must pass the same settings as the full one.
 func (b *Builder) controlPlaneEnv(st *state.Setup) []string {
-	return slices.Concat(b.env(st), credentialProviderEnv(), ingressAllowlistEnv(st), dataplaneEnv())
+	return slices.Concat(b.env(st), credentialProviderEnv(st), ingressAllowlistEnv(st), dataplaneEnv(), gatewaySkipsEnv(st))
 }
 
 // sandboxClassesEnv selects the default SandboxConfigs ate-setup deploys.
@@ -1120,22 +1181,30 @@ func sandboxClassesEnv(classes ...string) string {
 // v0.4.0 on; older trees ignore the variable.
 const defaultCredentialProvider = `{"name":"k8s.io"}`
 
+// noCredentialProvider selects no provider. ate-setup refuses any other
+// provider beside --no-atenet-egress, because only atenet-egress calls one.
+const noCredentialProvider = `{"enabled":false}`
+
 // CredentialProvider is the provider the control plane is deployed with: the
-// caller's ATE_CREDENTIAL_PROVIDER, else defaultCredentialProvider.
-func CredentialProvider() string {
+// caller's ATE_CREDENTIAL_PROVIDER, else noCredentialProvider when st skips
+// atenet-egress, else defaultCredentialProvider.
+func CredentialProvider(st *state.Setup) string {
 	if v := os.Getenv("ATE_CREDENTIAL_PROVIDER"); v != "" {
 		return v
+	}
+	if st.NoAtenetEgress {
+		return noCredentialProvider
 	}
 	return defaultCredentialProvider
 }
 
-// credentialProviderEnv passes defaultCredentialProvider, unless the caller
-// already exports ATE_CREDENTIAL_PROVIDER.
-func credentialProviderEnv() []string {
+// credentialProviderEnv passes CredentialProvider, unless the caller already
+// exports ATE_CREDENTIAL_PROVIDER.
+func credentialProviderEnv(st *state.Setup) []string {
 	if os.Getenv("ATE_CREDENTIAL_PROVIDER") != "" {
 		return nil
 	}
-	return []string{"ATE_CREDENTIAL_PROVIDER=" + defaultCredentialProvider}
+	return []string{"ATE_CREDENTIAL_PROVIDER=" + CredentialProvider(st)}
 }
 
 // DemoClientSPIFFEIDs are the identities of the counter demos' driver pods,
@@ -1193,6 +1262,10 @@ func IngressAllowlistSummary(st *state.Setup) string {
 // ATE_INGRESS_ALLOWED_SPIFFE_IDS the caller exported: the IngressClients step
 // prefilled from it, and what the user confirmed there is what counts.
 func ingressAllowlistEnv(st *state.Setup) []string {
+	if st.NoAtenetRouter {
+		// ate-setup refuses an allowlist beside --no-atenet-router.
+		return []string{"ATE_INGRESS_ALLOWED_SPIFFE_IDS="}
+	}
 	return []string{"ATE_INGRESS_ALLOWED_SPIFFE_IDS=" + strings.Join(st.IngressAllowedSPIFFEIDs, ",")}
 }
 

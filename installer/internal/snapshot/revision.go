@@ -15,11 +15,14 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -66,8 +69,9 @@ var (
 // install that has already provisioned a cluster.
 //
 // needImageFlags additionally requires the tree to be new enough to install
-// pre-built images, which only the pre-built track passes.
-func Resolve(ctx context.Context, repo, ref string, needImageFlags bool) (Revision, error) {
+// pre-built images, which only the pre-built track passes. skips are the
+// gateway skips the run sets (see SkipVariables), which the tree has to know.
+func Resolve(ctx context.Context, repo, ref string, needImageFlags bool, skips ...string) (Revision, error) {
 	repo = strings.TrimSpace(repo)
 	if err := checkRepoURL(repo); err != nil {
 		return Revision{}, err
@@ -76,7 +80,7 @@ func Resolve(ctx context.Context, repo, ref string, needImageFlags bool) (Revisi
 	if err != nil {
 		return Revision{}, err
 	}
-	envoy, noCSIDriverConfig, err := verifyCommit(ctx, repo, rev.Commit, needImageFlags)
+	envoy, noCSIDriverConfig, err := verifyCommit(ctx, repo, rev.Commit, needImageFlags, skips...)
 	if err != nil {
 		return Revision{}, err
 	}
@@ -230,7 +234,10 @@ const (
 // It also reports whether the tree has EnvoyDockerfile and whether its
 // generated CRD directory no longer ships CSIDriverConfigCRD. Both ask only
 // about paths, which the trees a blobless fetch brings down already answer.
-func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (envoy, noCSIDriverConfig bool, err error) {
+//
+// skips are the gateway skips the run sets. A tree whose ate-setup does not
+// name one ignores the variable and installs the gateway.
+func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool, skips ...string) (envoy, noCSIDriverConfig bool, err error) {
 	dir, err := os.MkdirTemp("", "substrate-gke-verify-")
 	if err != nil {
 		return false, false, err
@@ -251,7 +258,7 @@ func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (e
 		crdOut, crdErr := git(ctx, "--git-dir", dir, "ls-tree", "--name-only", "FETCH_HEAD", "--", CSIDriverConfigCRD)
 		noCSIDriverConfig = crdErr == nil && strings.TrimSpace(crdOut) != CSIDriverConfigCRD
 	}
-	if !needImageFlags {
+	if !needImageFlags && len(skips) == 0 {
 		return envoy, noCSIDriverConfig, nil
 	}
 	// A tree without imageFlagsDir is left alone: that is upstream
@@ -262,14 +269,61 @@ func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (e
 	if err != nil || strings.TrimSpace(out) != imageFlagsDir {
 		return envoy, noCSIDriverConfig, nil
 	}
-	_, err = git(ctx, "--git-dir", dir, "grep", "-q", "-e", imageFlagsName, "FETCH_HEAD", "--", imageFlagsDir+"/*.go")
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+	missing := func(text string) bool {
+		_, err := git(ctx, "--git-dir", dir, "grep", "-q", "-e", text, "FETCH_HEAD", "--", imageFlagsDir+"/*.go")
+		var ee *exec.ExitError
+		return errors.As(err, &ee) && ee.ExitCode() == 1
+	}
+	if needImageFlags && missing(imageFlagsName) {
 		return false, false, fmt.Errorf(
 			"substrate %s predates ate-setup's --%s, so it cannot install pre-built images; name a newer commit, or build from source instead",
 			shorten(sha), imageFlagsName)
 	}
+	for _, name := range skips {
+		if missing(name) {
+			return false, false, fmt.Errorf(
+				"substrate %s predates ate-setup's %s, so it would install the gateway the variable leaves out; name a newer commit, or unset the variable",
+				shorten(sha), name)
+		}
+	}
 	return envoy, noCSIDriverConfig, nil
+}
+
+// checkTreeSkips is verifyCommit's skips check for a tree on disk, which is
+// what a run with --substrate-root installs from. Like verifyCommit, it does
+// not judge a tree without imageFlagsDir.
+func checkTreeSkips(root string, skips []string) error {
+	dir := filepath.Join(root, imageFlagsDir)
+	if _, err := os.Stat(dir); len(skips) == 0 || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	found := map[string]bool{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".go" {
+			return err
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, name := range skips {
+			if bytes.Contains(src, []byte(name)) {
+				found[name] = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("reading ate-setup's source for the gateway skips: %w", err)
+	}
+	for _, name := range skips {
+		if !found[name] {
+			return fmt.Errorf(
+				"the substrate checkout at %s predates ate-setup's %s, so it would install the gateway the variable leaves out; use a newer checkout, or unset the variable",
+				root, name)
+		}
+	}
+	return nil
 }
 
 func git(ctx context.Context, args ...string) (string, error) {
