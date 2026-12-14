@@ -35,6 +35,10 @@ import (
 // the run. `make run-demo` (--demo) sets the counter demos' driver identities
 // instead, read-only, and says so, warning when that replaces an exported
 // value. Neither path merges lists.
+//
+// A run that skips atenet-router (snapshot.NoAtenetRouterEnv) has no
+// allowlist: the step is a read-only note, and warns when an exported value
+// is not used.
 type ingressScreen struct {
 	deps    *Deps
 	field   textinput.Model
@@ -43,7 +47,7 @@ type ingressScreen struct {
 
 func newIngressScreen(deps *Deps) *ingressScreen {
 	s := &ingressScreen{deps: deps}
-	if deps.Setup.DemoMode {
+	if s.readOnly() {
 		return s
 	}
 	value := strings.Join(deps.Setup.IngressAllowedSPIFFEIDs, ",")
@@ -56,17 +60,23 @@ func newIngressScreen(deps *Deps) *ingressScreen {
 	return s
 }
 
+// readOnly reports that the step has nothing to ask: a demo run and a run
+// without atenet-router both fix the allowlist.
+func (s *ingressScreen) readOnly() bool {
+	return s.deps.Setup.DemoMode || s.deps.Setup.NoAtenetRouter
+}
+
 func (s *ingressScreen) Init() tea.Cmd {
-	if s.deps.Setup.DemoMode {
+	if s.readOnly() {
 		return nil
 	}
 	return tea.Batch(s.field.Focus(), textinput.Blink)
 }
 
-func (s *ingressScreen) CapturesText() bool { return !s.deps.Setup.DemoMode }
+func (s *ingressScreen) CapturesText() bool { return !s.readOnly() }
 
 func (s *ingressScreen) Hints() []Hint {
-	if s.deps.Setup.DemoMode {
+	if s.readOnly() {
 		return []Hint{{"enter", "continue"}, {"b", "back"}}
 	}
 	return []Hint{{"enter", "confirm"}, {"esc", "back"}}
@@ -74,13 +84,16 @@ func (s *ingressScreen) Hints() []Hint {
 
 func (s *ingressScreen) Update(msg tea.Msg) tea.Cmd {
 	key, ok := msg.(tea.KeyMsg)
-	if s.deps.Setup.DemoMode {
+	if s.readOnly() {
 		if !ok {
 			return nil
 		}
 		switch key.String() {
 		case "enter":
-			s.deps.Setup.IngressAllowedSPIFFEIDs = append([]string(nil), snapshot.DemoClientSPIFFEIDs...)
+			s.deps.Setup.IngressAllowedSPIFFEIDs = nil
+			if !s.deps.Setup.NoAtenetRouter {
+				s.deps.Setup.IngressAllowedSPIFFEIDs = append([]string(nil), snapshot.DemoClientSPIFFEIDs...)
+			}
 			return goNext
 		case "b", "esc":
 			return goBack
@@ -111,6 +124,14 @@ func (s *ingressScreen) View(w int) string {
 	var b strings.Builder
 	b.WriteString(theme.Title.Render("Allow ingress clients") + "\n")
 	wrap := theme.Subtle.Width(max(w-2, 20))
+	if s.deps.Setup.NoAtenetRouter {
+		b.WriteString(wrap.Render(snapshot.NoAtenetRouterEnv+" is set, so this install has no ingress router and no client allowlist. ATE_INGRESS_ALLOWED_SPIFFE_IDS is sent empty: ate-setup refuses an allowlist without the router.") + "\n")
+		if exported := os.Getenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS"); exported != "" {
+			b.WriteString("\n" + theme.Warning.Width(max(w-2, 20)).Render("Your exported ATE_INGRESS_ALLOWED_SPIFFE_IDS ("+exported+") is not used for this run. Unset "+snapshot.NoAtenetRouterEnv+" to install the router with it.") + "\n")
+		}
+		b.WriteString("\n" + theme.Subtle.Render("Press [enter] to continue."))
+		return b.String()
+	}
 	b.WriteString(wrap.Render("The ingress router admits only clients that present a pod certificate whose SPIFFE ID is on its allowlist, and any listed client may reach any actor. A pod's ID comes from its namespace and service account: spiffe://cluster.local/ns/<namespace>/sa/<service-account>.") + "\n\n")
 
 	exported := os.Getenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS")

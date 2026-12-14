@@ -283,7 +283,7 @@ func (s *controlPlaneScreen) View(w int) string {
 	if s.deps.Setup.Prebuilt() {
 		subtitle = "Installs CRDs, the API server, controller, atenet, and atelet from\n" + s.deps.Setup.ImageSummary() + "."
 	}
-	subtitle += "\nEgress credential provider: " + snapshot.CredentialProvider() + " (set ATE_CREDENTIAL_PROVIDER to change it)."
+	subtitle += "\nEgress credential provider: " + snapshot.CredentialProvider(s.deps.Setup) + " (set ATE_CREDENTIAL_PROVIDER to change it)."
 	subtitle += "\nIngress router allowlist: " + snapshot.IngressAllowlistSummary(s.deps.Setup) + "."
 	b.WriteString(theme.Subtle.Render(subtitle) + "\n\n")
 	b.WriteString(s.comp.view(w))

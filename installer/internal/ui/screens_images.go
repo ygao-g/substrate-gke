@@ -163,12 +163,23 @@ func (s *imagesScreen) resolve(ref string) tea.Cmd {
 	// Only the pre-built track passes --image-repo, so only it needs a tree
 	// whose ate-setup knows the flag.
 	needImageFlags := s.mode == "release"
+	skips := s.skips()
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	return func() tea.Msg {
-		rev, err := snapshot.Resolve(ctx, repo, ref, needImageFlags)
+		rev, err := snapshot.Resolve(ctx, repo, ref, needImageFlags, skips...)
 		return resolvedMsg{s, rev, err}
 	}
+}
+
+// skips names the gateway skips the revision's ate-setup has to know. A tree
+// the user supplied is the one installed from whatever revision is named
+// here, and was checked when the installer started.
+func (s *imagesScreen) skips() []string {
+	if !s.deps.Builder.Managed {
+		return nil
+	}
+	return snapshot.SkipVariables(s.deps.Setup)
 }
 
 // stopResolving abandons an in-flight resolve, killing the git it is waiting
